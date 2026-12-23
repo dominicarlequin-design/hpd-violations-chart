@@ -80,6 +80,7 @@
       var cutoff = HPD.cutoffISO(HPD.WINDOW_MONTHS);
       var topRows = [];
       var details = {};
+      var allOpen = {};
 
       function loadDetail(row) {
         var key = HPD.buildKey(row);
@@ -92,6 +93,17 @@
           var trend = HPD.buildStackedTrend(results[1], HPD.WINDOW_MONTHS);
           details[key] = { bar: bar, trend: trend };
           return details[key];
+        });
+      }
+
+      // Class breakdown for every open violation on a building, no date limit.
+      function loadAllOpen(row) {
+        var key = HPD.buildKey(row);
+        if (allOpen[key]) return Promise.resolve(allOpen[key]);
+        var url = HPD.sodaUrl({ $select: 'class,count(*) as cnt', $where: HPD.buildWhere(row), $group: 'class' });
+        return HPD.fetchSoda(url).then(function (data) {
+          allOpen[key] = HPD.buildClassBar(data);
+          return allOpen[key];
         });
       }
 
@@ -172,22 +184,23 @@
         var hn = m ? m[1].toUpperCase() : null;
         var street = (m ? m[2] : q).toUpperCase().trim();
 
-        var where = "inspectiondate>='" + cutoff + "'";
-        if (hn) where += " AND housenumber='" + HPD.esc(hn) + "'";
-        if (street) where += " AND upper(streetname) like '%" + HPD.esc(street) + "%'";
+        // No date filter here, so buildings with only older open violations still show up.
+        var clauses = [];
+        if (hn) clauses.push("housenumber='" + HPD.esc(hn) + "'");
+        if (street) clauses.push("upper(streetname) like '%" + HPD.esc(street) + "%'");
 
         var url = HPD.sodaUrl({
-          $select: 'buildingid,housenumber,streetname,boro,count(*) as cnt',
-          $where: where,
+          $select: "buildingid,housenumber,streetname,boro,count(*) as total,sum(case(inspectiondate>='" + cutoff + "',1,true,0)) as cnt,min(inspectiondate) as oldest",
+          $where: clauses.join(' AND '),
           $group: 'buildingid,housenumber,streetname,boro',
-          $order: 'cnt DESC',
+          $order: 'cnt DESC,total DESC',
           $limit: '20'
         });
 
         HPD.fetchSoda(url).then(function (data) {
           stateEl.innerHTML = '';
           if (!data || !data.length) {
-            stateEl.innerHTML = '<div class="state-msg">No buildings found for “' + HPD.escapeHtml(q) + '” in the past ' + HPD.WINDOW_MONTHS + ' months.</div>';
+            stateEl.innerHTML = '<div class="state-msg">No buildings found for “' + HPD.escapeHtml(q) + '” with open violations.</div>';
             return;
           }
           renderResults(data);
@@ -200,13 +213,19 @@
         });
       }
 
+      function olderCount(row) {
+        return Math.max(0, (parseInt(row.total, 10) || 0) - (parseInt(row.cnt, 10) || 0));
+      }
+
       function renderResults(rows) {
         resultsEl.innerHTML = rows.map(function (row) {
           var key = HPD.buildKey(row);
+          var older = olderCount(row);
           return '<div class="result-row" data-key="' + HPD.escapeHtml(key) + '">' +
             '<div class="result-count">' + HPD.formatCount(row.cnt) + '</div>' +
             '<div class="result-address">' + HPD.escapeHtml(HPD.addressLabel(row)) + '</div>' +
             '<div class="result-meta">' + HPD.escapeHtml(HPD.boroughDisplay(row.boro)) + '</div>' +
+            (older ? '<div class="result-older">+ ' + HPD.formatCount(older) + ' older open violation' + (older === 1 ? '' : 's') + '</div>' : '') +
           '</div>';
         }).join('');
         Array.prototype.forEach.call(resultsEl.querySelectorAll('.result-row'), function (el, i) {
@@ -218,20 +237,53 @@
         selectedKey = HPD.buildKey(row);
         Array.prototype.forEach.call(resultsEl.querySelectorAll('.result-row'), function (r) { r.classList.remove('selected'); });
         el.classList.add('selected');
-        detailEl.innerHTML = '<div class="state-msg">Loading detail…</div>';
-        loadDetail(row).then(function (d) {
-          if (selectedKey !== HPD.buildKey(row)) return;
-          detailEl.innerHTML =
-            '<div style="margin-top:8px;">' +
-              '<div class="section-title">Violations by class</div>' +
-              HPD.renderBreakdownBar(d.bar.segments) +
-              HPD.renderBreakdownLegend(d.bar.segments) +
-              '<div class="section-title" style="margin-top:24px;">Past 12 months</div>' +
-              '<div class="trend-chart-wrap">' + HPD.renderTrendChart(d.trend) + '</div>' +
-            '</div>';
-        }).catch(function (e) {
-          detailEl.innerHTML = '<div class="state-msg state-error">' + HPD.escapeHtml(e.message) + '</div>';
+        // Open on "All open" when there is nothing recent to show.
+        renderDetail(row, parseInt(row.cnt, 10) ? 'recent' : 'all');
+      }
+
+      function renderDetail(row, view) {
+        var key = HPD.buildKey(row);
+        function tab(name, label, n) {
+          return '<button type="button" class="view-btn" data-view="' + name + '" aria-pressed="' + (view === name) + '">' + label + ' &middot; ' + HPD.formatCount(n) + '</button>';
+        }
+        detailEl.innerHTML =
+          '<div class="view-toggle" role="group" aria-label="Time range">' +
+            tab('recent', 'Past 12 months', row.cnt) + tab('all', 'All open', row.total) +
+          '</div>' +
+          '<div id="detail-body" aria-live="polite"><div class="state-msg">Loading detail…</div></div>';
+        Array.prototype.forEach.call(detailEl.querySelectorAll('.view-btn'), function (btn) {
+          btn.addEventListener('click', function () {
+            if (btn.getAttribute('data-view') === view) return;
+            renderDetail(row, btn.getAttribute('data-view'));
+            detailEl.querySelector('[aria-pressed="true"]').focus();
+          });
         });
+
+        var body = document.getElementById('detail-body');
+        var load = view === 'all' ? loadAllOpen(row) : loadDetail(row);
+        load.then(function (d) {
+          if (selectedKey !== key || !body.isConnected) return;
+          var bar = view === 'all' ? d : d.bar;
+          if (!bar.total) {
+            body.innerHTML = '<div class="state-msg">No open violations from the past 12 months.</div>';
+            return;
+          }
+          body.innerHTML =
+            '<div class="section-title">Violations by class</div>' +
+            HPD.renderBreakdownBar(bar.segments) +
+            HPD.renderBreakdownLegend(bar.segments) +
+            (view === 'all'
+              ? (row.oldest ? '<p class="detail-note">Oldest inspection: ' + HPD.escapeHtml(monthYear(row.oldest)) + '. These are still marked open by the city, even if repairs were made.</p>' : '')
+              : '<div class="section-title" style="margin-top:24px;">Past 12 months</div>' +
+                '<div class="trend-chart-wrap">' + HPD.renderTrendChart(d.trend) + '</div>');
+        }).catch(function (e) {
+          if (body.isConnected) body.innerHTML = '<div class="state-msg state-error">' + HPD.escapeHtml(e.message) + '</div>';
+        });
+      }
+
+      function monthYear(iso) {
+        var p = String(iso).split('-');
+        return new Date(+p[0], +p[1] - 1, 1).toLocaleString('en-US', { month: 'long', year: 'numeric' });
       }
     })();
   </script>
